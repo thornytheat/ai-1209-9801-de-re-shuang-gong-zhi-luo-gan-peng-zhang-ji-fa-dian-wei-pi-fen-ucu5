@@ -35,6 +35,7 @@ class DriftGateDecision:
     shard_weights: tuple[ShardGateWeight, ...]
     confidence_log_norm: float
     baseline_silica_ema: float
+    calibration_withheld: bool = False
 
     def weight_for_well(self, well_id: str) -> float:
         """Return effective non-negative weight for a specific wellhead shard."""
@@ -52,6 +53,7 @@ class DriftGateDecision:
             "quarantined_well_ids": list(self.quarantined_well_ids),
             "confidence_log_norm": round(self.confidence_log_norm, 10),
             "baseline_silica_ema": round(self.baseline_silica_ema, 8),
+            "calibration_withheld": self.calibration_withheld,
             "weights": {
                 item.well_id: round(item.effective_weight, 10)
                 for item in self.shard_weights

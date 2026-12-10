@@ -11,7 +11,10 @@ from geothermal_expander.brine_drift_gate.contracts import (
     StaleCalibrationError,
 )
 from geothermal_expander.enthalpy_norm.contracts import EnthalpyMoments
-from geothermal_expander.screw_shard_sum.contracts import ShardReductionResult
+from geothermal_expander.screw_shard_sum.contracts import (
+    ShardReductionResult,
+    WellheadShardSummary,
+)
 
 
 def stable_confidence_weights(
@@ -47,7 +50,15 @@ def stable_confidence_weights(
 
 
 class BrineDriftGateService:
-    """Attenuates silica-scaling outlier shards and enforces calibration version fences."""
+    """Attenuates silica-scaling outlier shards and enforces calibration version fences.
+
+    Quarantine screening is baseline-independent and runs before any confidence
+    weighting. The confidence softmax is computed over non-quarantined shards only,
+    so a quarantined wellhead's extreme confidence logit can never suppress healthy
+    wellheads. The drift baseline used for attenuation is derived deterministically
+    from the healthy shards of the reduction being evaluated, which keeps each
+    decision a pure function of that reduction.
+    """
 
     def __init__(
         self,
@@ -58,7 +69,6 @@ class BrineDriftGateService:
         silica_quarantine_threshold: float = 1.20,
         enthalpy_z_quarantine: float = 4.5,
         confidence_temperature: float = 1.0,
-        ema_alpha: float = 0.25,
     ) -> None:
         if silica_quarantine_threshold <= silica_warn_threshold:
             raise ValueError("silica_quarantine_threshold must exceed silica_warn_threshold")
@@ -68,9 +78,7 @@ class BrineDriftGateService:
         self._silica_quarantine = silica_quarantine_threshold
         self._enthalpy_z_quarantine = enthalpy_z_quarantine
         self._temperature = confidence_temperature
-        self._ema_alpha = ema_alpha
         self._baseline_silica_ema = 0.15
-        self._history_count = 0
 
     @property
     def calibration_version(self) -> int:
@@ -98,9 +106,9 @@ class BrineDriftGateService:
         self._calibration_version = calibration_version
         self._fence_epoch = fence_epoch
         self._baseline_silica_ema = baseline_silica_ema
-        self._history_count = 0
 
-    def _check_fence(self, calibration_version: int, fence_epoch: int) -> None:
+    def _check_fence(self, calibration_version: int, fence_epoch: int) -> int:
+        """Validate fencing without mutating gate state; return the publishable version."""
         if fence_epoch != self._fence_epoch:
             raise StaleCalibrationError(
                 f"fence epoch mismatch: got {fence_epoch}, active {self._fence_epoch}"
@@ -109,28 +117,30 @@ class BrineDriftGateService:
             raise StaleCalibrationError(
                 f"stale calibration version {calibration_version} < active {self._calibration_version}"
             )
-        if calibration_version > self._calibration_version:
-            self._calibration_version = calibration_version
+        return max(calibration_version, self._calibration_version)
 
-    def _evaluate_shard_attenuation(
+    def _screen_shard(
         self,
         *,
         silica_index: float,
         shard_mean_enthalpy: float,
         moments: EnthalpyMoments,
-    ) -> tuple[float, bool, str]:
+    ) -> tuple[bool, str]:
+        """Baseline-independent quarantine screening for a single wellhead shard."""
         if silica_index >= self._silica_quarantine:
-            return 0.0, True, "silica_scaling_quarantine"
-
+            return True, "silica_scaling_quarantine"
         if not moments.enthalpy.empty_bucket and not moments.enthalpy.zero_variance_guarded:
             z_dev = abs(shard_mean_enthalpy - moments.enthalpy.mean) / moments.enthalpy.std
             if z_dev >= self._enthalpy_z_quarantine:
-                return 0.0, True, "enthalpy_outlier_quarantine"
+                return True, "enthalpy_outlier_quarantine"
+        return False, "ok"
 
+    def _attenuation(self, *, silica_index: float, baseline_silica: float) -> float:
+        """Smooth exponential damping of moderate drift relative to the batch baseline."""
         excess = max(0.0, silica_index - self._silica_warn)
-        drift_delta = max(0.0, silica_index - self._baseline_silica_ema)
+        drift_delta = max(0.0, silica_index - baseline_silica)
         damping = math.exp(-(2.5 * excess + 0.8 * drift_delta))
-        return min(max(damping, 0.05), 1.0), False, "ok"
+        return min(max(damping, 0.05), 1.0)
 
     def evaluate_shards(
         self,
@@ -141,8 +151,15 @@ class BrineDriftGateService:
         fence_epoch: int,
         update_baseline: bool = True,
     ) -> DriftGateDecision:
-        """Assign drift-attenuated, overflow-safe weights to each wellhead shard."""
-        self._check_fence(calibration_version, fence_epoch)
+        """Assign drift-attenuated, overflow-safe weights to each wellhead shard.
+
+        With ``update_baseline=False`` this call is side-effect free: the gate's
+        calibration version and drift baseline are only adopted when
+        ``update_baseline=True`` (i.e. after the ledger commit has succeeded).
+        When no healthy shard remains, calibration is withheld: every weight is
+        zero and the published calibration version stays at the current one.
+        """
+        publishable_version = self._check_fence(calibration_version, fence_epoch)
         shards = reduction.shard_summaries
         if not shards:
             return DriftGateDecision(
@@ -153,79 +170,95 @@ class BrineDriftGateService:
                 shard_weights=(),
                 confidence_log_norm=0.0,
                 baseline_silica_ema=self._baseline_silica_ema,
+                calibration_withheld=True,
             )
 
-        raw_scores = [shard.mean_confidence_score for shard in shards]
-        norm_probs, log_norm = stable_confidence_weights(
-            raw_scores, temperature=self._temperature
-        )
-
-        provisional: list[tuple[str, float, float, float, float, bool, str]] = []
+        # Pass 1: baseline-independent quarantine screening.
+        screened: list[tuple[WellheadShardSummary, bool, str]] = []
         healthy_silica: list[float] = []
-        for shard, conf_prob in zip(shards, norm_probs):
-            attenuation, quarantined, reason = self._evaluate_shard_attenuation(
+        for shard in shards:
+            quarantined, reason = self._screen_shard(
                 silica_index=shard.mean_silica_index,
                 shard_mean_enthalpy=float(shard.mean_enthalpy_kj),
                 moments=moments,
             )
-            provisional.append(
-                (
-                    shard.well_id,
-                    shard.mean_confidence_score,
-                    conf_prob,
-                    shard.mean_silica_index,
-                    attenuation,
-                    quarantined,
-                    reason,
-                )
-            )
+            screened.append((shard, quarantined, reason))
             if not quarantined:
                 healthy_silica.append(shard.mean_silica_index)
 
-        raw_effective = [item[2] * item[4] for item in provisional]
-        eff_sum = math.fsum(raw_effective)
+        withheld = not healthy_silica
+        if healthy_silica:
+            # Deterministic baseline: pure function of the evaluated reduction.
+            baseline = math.fsum(healthy_silica) / len(healthy_silica)
+        else:
+            baseline = self._baseline_silica_ema
+
+        # Pass 2: confidence softmax restricted to healthy shards, so a
+        # quarantined wellhead's spiking confidence can never zero out the
+        # healthy ones (no shared denominator, no underflow collapse).
+        healthy_scores = [
+            shard.mean_confidence_score for shard, quarantined, _ in screened if not quarantined
+        ]
+        if healthy_scores:
+            norm_probs, log_norm = stable_confidence_weights(
+                healthy_scores, temperature=self._temperature
+            )
+        else:
+            norm_probs, log_norm = (), 0.0
+
+        provisional: list[tuple[WellheadShardSummary, float, float, bool, str]] = []
+        healthy_idx = 0
+        for shard, quarantined, reason in screened:
+            if quarantined:
+                provisional.append((shard, 0.0, 0.0, True, reason))
+            else:
+                attenuation = self._attenuation(
+                    silica_index=shard.mean_silica_index, baseline_silica=baseline
+                )
+                provisional.append(
+                    (shard, norm_probs[healthy_idx], attenuation, False, reason)
+                )
+                healthy_idx += 1
+
+        # eff_sum is strictly positive whenever a healthy shard exists: the top
+        # softmax probability is >= 1/n and attenuation is floored at 0.05.
+        eff_sum = math.fsum(prob * atten for _, prob, atten, quarantined, _ in provisional if not quarantined)
 
         shard_weights: list[ShardGateWeight] = []
         quarantined_ids: list[str] = []
-        for item, eff in zip(provisional, raw_effective):
-            well_id, raw_c, norm_c, silica_idx, atten, is_q, reason = item
-            if is_q:
-                quarantined_ids.append(well_id)
+        for shard, norm_c, atten, quarantined, reason in provisional:
+            if quarantined:
+                quarantined_ids.append(shard.well_id)
                 final_w = 0.0
-            elif eff_sum > 0.0:
-                final_w = eff / eff_sum
             else:
-                final_w = 0.0
+                final_w = (norm_c * atten) / eff_sum
             shard_weights.append(
                 ShardGateWeight(
-                    well_id=well_id,
-                    raw_confidence=raw_c,
+                    well_id=shard.well_id,
+                    raw_confidence=shard.mean_confidence_score,
                     normalized_confidence=norm_c,
-                    silica_index=silica_idx,
+                    silica_index=shard.mean_silica_index,
                     attenuation_factor=atten,
                     effective_weight=final_w,
-                    quarantined=is_q,
+                    quarantined=quarantined,
                     quarantine_reason=reason,
                 )
             )
 
-        if update_baseline and healthy_silica:
-            batch_silica = math.fsum(healthy_silica) / len(healthy_silica)
-            if self._history_count == 0:
-                self._baseline_silica_ema = batch_silica
-            else:
-                self._baseline_silica_ema = (
-                    (1.0 - self._ema_alpha) * self._baseline_silica_ema
-                    + self._ema_alpha * batch_silica
-                )
-            self._history_count += 1
+        decision_version = self._calibration_version if withheld else publishable_version
+        if update_baseline:
+            if healthy_silica:
+                self._baseline_silica_ema = baseline
+            if not withheld:
+                self._calibration_version = publishable_version
 
         return DriftGateDecision(
-            calibration_version=self._calibration_version,
+            calibration_version=decision_version,
             fence_epoch=self._fence_epoch,
             active_shard_count=len(shards) - len(quarantined_ids),
             quarantined_well_ids=tuple(sorted(quarantined_ids)),
             shard_weights=tuple(shard_weights),
             confidence_log_norm=log_norm,
-            baseline_silica_ema=self._baseline_silica_ema,
+            baseline_silica_ema=baseline,
+            calibration_withheld=withheld,
         )

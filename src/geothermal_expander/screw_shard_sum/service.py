@@ -109,6 +109,10 @@ class ScrewShardReducer:
         """Return number of distinct active canonical leaves currently held."""
         return len(self._leaves)
 
+    def count_absent_keys(self, sample_keys: Iterable[str]) -> int:
+        """Count how many of the given canonical keys are not yet retained."""
+        return sum(1 for key in sample_keys if key not in self._leaves)
+
     def ingest_samples(self, samples: Iterable[WellheadSample]) -> int:
         """Ingest active samples into canonical leaf map; returns newly inserted count."""
         added = 0

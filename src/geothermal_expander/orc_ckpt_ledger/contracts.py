@@ -61,6 +61,19 @@ class CommitReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class BatchCommitRecord:
+    """Read-only view of a recorded wellhead batch commit."""
+
+    batch_key: str
+    generation: int
+    fence_epoch: int
+    payload_digest: str
+    active_sample_count: int
+    state_digest: str
+    superseded: bool
+
+
+@dataclass(frozen=True, slots=True)
 class RetractionRecord:
     """Audit record for a retracted wellhead shard or sample key."""
 

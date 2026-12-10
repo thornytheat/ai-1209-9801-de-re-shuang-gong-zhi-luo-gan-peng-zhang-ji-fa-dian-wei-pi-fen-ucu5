@@ -39,6 +39,12 @@ Each sample submitted to `POST /api/v1/wellheads/commit` or loaded from `sample_
   - `target_key TEXT NOT NULL` (either `well_id` or `well_id:timestamp_ms:sample_seq`)
   - `reason`, `applied_generation`, `fence_epoch`, `created_at_ms`
 
+Ledger invariants enforced inside `BEGIN IMMEDIATE` transactions:
+
+- `calibration_version` is monotonic across `orc_generations`: a batch carrying an older version than the latest committed generation is rejected as stale.
+- Idempotent replay only matches live (`superseded = 0`) commits. Re-submitting a superseded `batch_key` with the same payload digest re-commits it under the current generation and fence epoch; a mismatched digest raises an idempotency conflict either way.
+- `active_sample_count` recorded per generation is cumulative over the accumulated canonical sample set.
+
 ## 3. HTTP Endpoint Specifications
 
 ### `GET /healthz`
@@ -64,7 +70,7 @@ Request JSON:
   "samples": []
 }
 ```
-- `200 OK`: Returns `receipt`, `slice_audit`, `reduction`, `drift_gate`, and `gradient_step`.
+- `200 OK`: Returns `receipt`, `slice_audit`, `reduction`, `drift_gate`, and `gradient_step`. `drift_gate.calibration_withheld` is `true` when no healthy shard remains; in that case the batch is lodged for audit with the previous weights and calibration version preserved, and the quarantine evidence is recorded in the generation metadata.
 - `400 Bad Request`: Missing required fields or invalid types.
 - `409 Conflict`: Stale `expected_generation` / `expected_fence_epoch`, stale `calibration_version`, or reused `batch_key` with mismatched payload digest.
 

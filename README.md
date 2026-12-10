@@ -37,9 +37,9 @@ The codebase is organized as a strict directed acyclic graph of seven independen
 | `wellhead_slices` | Multi-wellhead telemetry parsing, causal timestamp cutoff (`timestamp_ms <= window_cutoff_ms`), dry-well/maintenance mask isolation, and canonical key ordering. |
 | `enthalpy_norm` | Anchor-shifted centered moment computation for high-baseline brine enthalpy and pressure drop, zero-variance/empty-bucket guards, parallel shard moment merging, and bounded saturation-ratio scaling. |
 | `screw_shard_sum` | 28-digit `Decimal` balanced pairwise canonical tree reducer guaranteeing exact parity across single-item, micro-batch, full-batch, shuffled, and multi-shard execution, plus exact late-wellhead retraction. |
-| `brine_drift_gate` | Cross-batch silica-scaling drift attenuation, outlier shard quarantine, max-shifted log-domain confidence weighting, and monotonic calibration version fencing. |
+| `brine_drift_gate` | Cross-batch silica-scaling drift attenuation, quarantine-first outlier screening, healthy-only max-shifted log-domain confidence weighting, deterministic drift baselines, calibration withholding when no healthy shard remains, and monotonic calibration version fencing. |
 | `rotor_grad_step` | Generation-fenced micro-batch gradient accumulation for isentropic efficiency weights, L2 norm clipping, thermal decay learning-rate scheduling, and snapshot rollback resets. |
-| `orc_ckpt_ledger` | SQLite WAL checkpoint ledger (`orc_generations`, `well_commits`, `retraction_log`) with `BEGIN IMMEDIATE` optimistic generation concurrency, idempotent batch keys, and rollback epoch bumping. |
+| `orc_ckpt_ledger` | SQLite WAL checkpoint ledger (`orc_generations`, `well_commits`, `retraction_log`) with `BEGIN IMMEDIATE` optimistic generation concurrency, idempotent batch keys, monotonic calibration-version fencing, superseded-commit reactivation, and rollback epoch bumping. |
 | `thermal_parity` | Six-mode parity verification matrix, cross-module rollback/retraction isolation checks, and `tracemalloc` linear-memory scaling diagnostics. |
 
 ## HTTP API

@@ -82,13 +82,19 @@ def _compute_slice_digest(
     window_cutoff_ms: int,
     active_samples: Sequence[WellheadSample],
 ) -> str:
-    payload = {
-        "lot_id": lot_id,
-        "window_cutoff_ms": window_cutoff_ms,
-        "keys": [canonical_sample_key(item) for item in active_samples],
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:16]
+    # Streaming canonical hash over full telemetry (not just sample keys), so
+    # idempotent replay can never confuse distinct payloads that share keys.
+    hasher = hashlib.sha256()
+    hasher.update(f"{lot_id}|{window_cutoff_ms}".encode("utf-8"))
+    for item in active_samples:
+        hasher.update(
+            f"{item.well_id}|{item.timestamp_ms}|{item.sample_seq}"
+            f"|{item.brine_enthalpy_kj!r}|{item.pressure_drop_kpa!r}"
+            f"|{item.mass_flow_kgs!r}|{item.saturation_ratio!r}|{item.rotor_rpm!r}"
+            f"|{item.isentropic_target_kw!r}|{item.confidence_score!r}"
+            f"|{item.silica_index!r}|{item.active_mask!r}|{item.status_flag}".encode("utf-8")
+        )
+    return hasher.hexdigest()[:16]
 
 
 class WellheadSliceService:

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from geothermal_expander.orc_ckpt_ledger.contracts import (
+    BatchCommitRecord,
     CommitReceipt,
     GenerationSnapshot,
     IdempotencyConflictError,
@@ -155,6 +156,26 @@ class OrcCheckpointLedger:
             raise LedgerError(f"generation {generation} not found")
         return self._row_to_snapshot(row)
 
+    def lookup_batch(self, batch_key: str) -> BatchCommitRecord | None:
+        """Return the recorded commit for batch_key, or None if never committed."""
+        row = self._conn.execute(
+            "SELECT batch_key, generation, fence_epoch, payload_digest, "
+            "active_sample_count, state_digest, superseded FROM well_commits "
+            "WHERE batch_key = ?",
+            (batch_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return BatchCommitRecord(
+            batch_key=str(row["batch_key"]),
+            generation=int(row["generation"]),
+            fence_epoch=int(row["fence_epoch"]),
+            payload_digest=str(row["payload_digest"]),
+            active_sample_count=int(row["active_sample_count"]),
+            state_digest=str(row["state_digest"]),
+            superseded=bool(row["superseded"]),
+        )
+
     def commit_batch(
         self,
         *,
@@ -169,7 +190,15 @@ class OrcCheckpointLedger:
         active_sample_count: int,
         metadata: dict[str, Any] | None = None,
     ) -> CommitReceipt:
-        """Atomically commit a batch using BEGIN IMMEDIATE optimistic fencing."""
+        """Atomically commit a batch using BEGIN IMMEDIATE optimistic fencing.
+
+        Idempotent replay only matches live (non-superseded) commits. A batch
+        whose earlier commit was superseded by a rollback is re-committed under
+        the current generation and fence epoch so its contribution rejoins the
+        active calibration version. Calibration versions are fenced
+        monotonically: a batch carrying an older version than the latest
+        committed generation is rejected as stale.
+        """
         if not batch_key.strip():
             raise LedgerError("batch_key must be non-empty")
         meta = dict(metadata or {})
@@ -178,28 +207,37 @@ class OrcCheckpointLedger:
             existing = self._conn.execute(
                 "SELECT * FROM well_commits WHERE batch_key = ?", (batch_key,)
             ).fetchone()
+            reactivating = False
             if existing is not None:
                 if str(existing["payload_digest"]) != payload_digest:
                     raise IdempotencyConflictError(f"batch_key {batch_key!r} payload mismatch")
-                self._conn.execute("COMMIT")
-                return CommitReceipt(
-                    batch_key=batch_key,
-                    generation=int(existing["generation"]),
-                    fence_epoch=int(existing["fence_epoch"]),
-                    payload_digest=str(existing["payload_digest"]),
-                    idempotent_replay=True,
-                    active_sample_count=int(existing["active_sample_count"]),
-                    state_digest=str(existing["state_digest"]),
-                )
+                if not int(existing["superseded"]):
+                    self._conn.execute("COMMIT")
+                    return CommitReceipt(
+                        batch_key=batch_key,
+                        generation=int(existing["generation"]),
+                        fence_epoch=int(existing["fence_epoch"]),
+                        payload_digest=str(existing["payload_digest"]),
+                        idempotent_replay=True,
+                        active_sample_count=int(existing["active_sample_count"]),
+                        state_digest=str(existing["state_digest"]),
+                    )
+                reactivating = True
 
             latest = self._conn.execute(
                 "SELECT * FROM orc_generations ORDER BY generation DESC LIMIT 1"
             ).fetchone()
             cur_gen, cur_epoch = int(latest["generation"]), int(latest["fence_epoch"])
+            cur_cal_version = int(latest["calibration_version"])
             if expected_generation != cur_gen or expected_fence_epoch != cur_epoch:
                 raise StaleGenerationError(
                     f"expected (gen={expected_generation}, epoch={expected_fence_epoch}), "
                     f"actual (gen={cur_gen}, epoch={cur_epoch})"
+                )
+            if calibration_version < cur_cal_version:
+                raise StaleGenerationError(
+                    f"stale calibration version {calibration_version} "
+                    f"< active {cur_cal_version}"
                 )
 
             next_gen = cur_gen + 1
@@ -216,13 +254,26 @@ class OrcCheckpointLedger:
                     now_ms,
                 ),
             )
-            self._conn.execute(
-                _INSERT_COMMIT_SQL,
-                (
-                    batch_key, next_gen, cur_epoch, payload_digest, json.dumps(list(sample_keys)),
-                    json.dumps(list(samples_payload)), active_sample_count, digest, now_ms,
-                ),
-            )
+            if reactivating:
+                self._conn.execute(
+                    "UPDATE well_commits SET generation = ?, fence_epoch = ?, "
+                    "sample_keys_json = ?, samples_payload_json = ?, "
+                    "active_sample_count = ?, state_digest = ?, superseded = 0, "
+                    "created_at_ms = ? WHERE batch_key = ?",
+                    (
+                        next_gen, cur_epoch, json.dumps(list(sample_keys)),
+                        json.dumps(list(samples_payload)), active_sample_count, digest,
+                        now_ms, batch_key,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    _INSERT_COMMIT_SQL,
+                    (
+                        batch_key, next_gen, cur_epoch, payload_digest, json.dumps(list(sample_keys)),
+                        json.dumps(list(samples_payload)), active_sample_count, digest, now_ms,
+                    ),
+                )
             self._conn.execute("COMMIT")
             return CommitReceipt(
                 batch_key=batch_key, generation=next_gen, fence_epoch=cur_epoch,
@@ -339,6 +390,17 @@ class OrcCheckpointLedger:
                 if key not in retracted and item["well_id"] not in retracted:
                     collected.append(item)
         return collected
+
+    def list_active_commit_batches(self) -> list[tuple[str, int, list[dict[str, Any]]]]:
+        """Return (batch_key, generation, payloads) per live commit in generation order."""
+        rows = self._conn.execute(
+            "SELECT batch_key, generation, samples_payload_json FROM well_commits "
+            "WHERE superseded = 0 ORDER BY generation ASC"
+        ).fetchall()
+        return [
+            (str(row["batch_key"]), int(row["generation"]), list(json.loads(row["samples_payload_json"])))
+            for row in rows
+        ]
 
     def list_retracted_keys(self) -> set[str]:
         """Return all sample keys or well IDs currently retracted in the ledger."""
